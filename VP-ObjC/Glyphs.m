@@ -227,9 +227,14 @@ CGSize VPGlyphViewBox(VPGlyphKind kind) {
     return CGSizeMake(24, 24);
 }
 
+/* The raw (viewBox-space) path is parsed ONCE per glyph and kept for the
+ * life of the process. Before 18-nov-2026 (PR136 profiling) every drawRect
+ * re-tokenized the SVG string -- at 30 fps while Claude was working that was
+ * about half of all paint time and the app's main CPU cost. Fitting is just
+ * an affine transform, so it stays per call. Main thread only (AppKit draw). */
 CGPathRef VPGlyphPathCreateFitted(VPGlyphKind kind, CGSize size) {
-    CGPathRef raw = VPSVGPathCreate(VPGlyphPathString(kind));
-    CGPathRef fitted = VPSVGPathCreateFitted(raw, VPGlyphViewBox(kind), size);
-    CGPathRelease(raw);
-    return fitted;
+    static CGPathRef cache[2] = { NULL, NULL };
+    NSInteger i = (kind == VPGlyphKindOpenAI) ? 1 : 0;
+    if (!cache[i]) cache[i] = VPSVGPathCreate(VPGlyphPathString(kind)); /* intentionally never released */
+    return VPSVGPathCreateFitted(cache[i], VPGlyphViewBox(kind), size);
 }

@@ -28,6 +28,9 @@ unusable.
 
 ## Files
 
+- Build in one step (18-nov-2026, PR136): `VP-ObjC/Scripts/build-vp-objc.sh` -- same commands as below, kept in sync.
+- `WiFiMonitor.h/.m` (PR136) -- WiFi cell data: CoreWLAN signal + interface byte counters every 2 s; stop() means zero reads; networkQuality speed test only on a confirmed menu action.
+
 - `Palette.h/.m` — colors (#00FF88/​#F2FF00/​#FF3F00 + white-alpha tracks) and
   usage-band thresholds (50%/70%), from `VP/Palette.swift` + `VP/UsageBand.swift`.
 - `Glyphs.h/.m` — the SVG "d"-string parser and the two embedded Claude/OpenAI
@@ -76,10 +79,10 @@ one-type-per-file granularity, and fewer files compile and link faster.
 
 ```
 mkdir -p "build-objc/Codenotch VP.app/Contents/MacOS" "build-objc/Codenotch VP.app/Contents/Resources"
-clang -fobjc-arc -framework AppKit -framework CoreGraphics -framework Security -framework QuartzCore \
+clang -fobjc-arc -framework AppKit -framework CoreGraphics -framework Security -framework QuartzCore -framework CoreWLAN \
   VP-ObjC/Palette.m VP-ObjC/Glyphs.m VP-ObjC/UsageModel.m \
   VP-ObjC/ClaudeUsageFile.m VP-ObjC/ClaudeOAuthUsage.m VP-ObjC/CodexUsageReader.m \
-  VP-ObjC/NotchWindow.m VP-ObjC/AppDelegate.m VP-ObjC/main.m \
+  VP-ObjC/WiFiMonitor.m VP-ObjC/NotchWindow.m VP-ObjC/AppDelegate.m VP-ObjC/main.m \
   -o "build-objc/Codenotch VP.app/Contents/MacOS/Codenotch VP"
 cp VP-ObjC/../VP/Info.plist "build-objc/Codenotch VP.app/Contents/Info.plist"
 cp VP-ObjC/assets/icon/AppIcon.icns "build-objc/Codenotch VP.app/Contents/Resources/AppIcon.icns"

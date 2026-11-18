@@ -116,6 +116,55 @@ CGPathRef VPRoundedRectPathCreate(CGSize size, CGFloat radius);
 @property (nonatomic, getter=isWeeklyStale) BOOL weeklyStale;
 @end
 
+#pragma mark - WiFi cell (PR136)
+
+/* What the WiFi cell shows under its ring (CEO request, 18-nov-2026: "que yo
+ * pudiese elegir... si es con números, sin números"). Chosen from the
+ * settings menu, persisted. */
+typedef NS_ENUM(NSInteger, VPWiFiDisplayMode) {
+    VPWiFiDisplayModeRingOnly = 0,   /* just the ring, no text */
+    VPWiFiDisplayModeSignal = 1,     /* ring + dBm */
+    VPWiFiDisplayModeTraffic = 2,    /* ring + live down/up Mb/s (default) */
+    VPWiFiDisplayModeLink = 3        /* ring + link rate to the router, Mb/s (CEO, 18-nov-2026) */
+};
+
+@class VPWiFiReading;
+
+/* The WiFi ring: arc = signal strength (-90 dBm empty, -50 dBm full),
+ * coloured green / yellow / red by quality, WiFi glyph in the middle. Same
+ * diameter and stroke as the provider rings so the pill reads as one system. */
+@interface VPWiFiCellView : NSView
+@property (nonatomic, strong, nullable) VPWiFiReading *reading;
+@property (nonatomic) VPWiFiDisplayMode mode;
+@property (nonatomic, getter=isMeasuring) BOOL measuring; /* speed test running */
++ (CGFloat)heightForMode:(VPWiFiDisplayMode)mode;
+@end
+
+/* "1,2" / "48" / "0" -- megabits per second, Spanish decimal comma. */
+NSString *VPFormatMbps(double mbps);
+
+/* One readable metric on the WiFi card (CEO, 18-nov-2026: "yo solo veo el
+ * número, pero no entiendo si es algo malo o algo bueno"). Drawn as
+ * "Label ........ value · Verdict" with the verdict coloured, and under it a
+ * thin red|yellow|green range strip with a white marker where you are --
+ * the range and your position, without having to remember thresholds. */
+@interface VPCardGauge : NSObject
+@property (nonatomic, copy) NSString *label;
+@property (nonatomic, copy) NSString *value;     /* "-56 dBm" */
+@property (nonatomic, copy) NSString *verdict;   /* "Buena" */
+@property (nonatomic, strong) NSColor *color;    /* verdict colour */
+@property (nonatomic) double position;           /* 0..1 along the strip */
+@property (nonatomic) double cutLow;             /* 0..1: red -> yellow boundary */
+@property (nonatomic) double cutHigh;            /* 0..1: yellow -> green boundary */
+@end
+
+/* The three judged WiFi metrics, with their ranges and cut points (one
+ * place, so the card and any test render agree):
+ *   Señal   -90..-30 dBm   mala < -70 <= regular < -60 <= buena
+ *   Enlace    0..900 Mb/s  malo < 150 <= regular < 400 <= bueno
+ *   Margen    0..45 dB     malo < 15  <= regular < 25  <= bueno       */
+NSArray<VPCardGauge *> *VPWiFiGauges(VPWiFiReading *reading);
+
 #pragma mark - Tooltip card
 
 /* The black hover card: title with glyph, then one row per VPLimitRow
@@ -144,6 +193,18 @@ CGPathRef VPRoundedRectPathCreate(CGSize size, CGFloat radius);
 /* Y (in this view's own flipped coordinates) where the pointer triangle on
  * the right edge should be centred — set to the hovered ring's centre. */
 @property (nonatomic, nullable) NSNumber *pointerY;
+
+/* WiFi card (PR136). When infoRows is non-nil the card draws a WiFi glyph in
+ * the title, an optional signal bar, then plain "label ... value" rows,
+ * instead of the usage rows above. */
+@property (nonatomic, copy, nullable) NSArray<NSArray<NSString *> *> *infoRows;
+@property (nonatomic) BOOL showsSignalBar;
+@property (nonatomic) double signalFraction;
+@property (nonatomic, strong, nullable) NSColor *signalColor;
+@property (nonatomic, copy, nullable) NSString *signalText;
+@property (nonatomic, copy, nullable) NSArray<VPCardGauge *> *gauges; /* drawn before infoRows */
++ (CGFloat)heightForInfoRows:(NSUInteger)count signalBar:(BOOL)signalBar;
++ (CGFloat)heightForGauges:(NSUInteger)gauges infoRows:(NSUInteger)rows;
 
 /* Height accounts for each row's real label/reset-time text: a row whose
  * label is long enough to collide with its reset time (e.g. "Fable esta
@@ -188,7 +249,19 @@ CGPathRef VPRoundedRectPathCreate(CGSize size, CGFloat radius);
 @property (nonatomic, getter=isClaudeVisible) BOOL claudeVisible;
 @property (nonatomic, getter=isCodexVisible) BOOL codexVisible;
 @property (nonatomic, readonly) NSInteger visibleCellCount;
+/* WiFi section (PR136): its own cell below the AI providers, separated from
+ * them by a short hairline when both sections are shown. */
+@property (nonatomic, strong, readonly) VPWiFiCellView *wifiCell;
+@property (nonatomic, getter=isWiFiVisible) BOOL wifiVisible;
+@property (nonatomic) VPWiFiDisplayMode wifiMode;
+/* Full pill height for whatever is currently visible. */
+@property (nonatomic, readonly) CGFloat pillTotalHeight;
+- (void)layoutCells;
+- (void)rebuildTrackingAreas;
 @end
+
+/* Boxed value passed to hoverChangedProvider: for the WiFi cell. */
+extern NSInteger const VPHoverWiFi;
 
 #pragma mark - Window controller
 

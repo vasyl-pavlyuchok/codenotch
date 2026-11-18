@@ -1,6 +1,9 @@
 /* audience: machine */
 #import "NotchWindow.h"
+#import "WiFiMonitor.h"
 #import <QuartzCore/QuartzCore.h>
+
+NSInteger const VPHoverWiFi = 100;
 
 #pragma mark - VPLayout
 
@@ -56,8 +59,10 @@ static CGFloat gVPPillScale = 1.0;
  * cierra la app y alojara mas ajustes). */
 + (CGFloat)dividerGap { return 10 * self.scale; }
 + (CGFloat)dividerThickness { return 1 * self.scale; }
-+ (CGFloat)footerHeight { return 20 * self.scale; }
-+ (CGFloat)footerIconSize { return 13 * self.scale; }
+/* Gear +20% (CEO, 18-nov-2026: "ligeramente más grande... un 20 por 100"):
+ * icon 13 -> 15.6, strip 20 -> 22 so it keeps its breathing room. */
++ (CGFloat)footerHeight { return 22 * self.scale; }
++ (CGFloat)footerIconSize { return 15.6 * self.scale; }
 
 /* Reducida a ~75% (CEO feedback, 18-sep-2026: "hay que reducir tambien el
  * tamaño de lo otro" -- misma logica que la pastilla al 55%, la tarjeta
@@ -116,6 +121,20 @@ CGPathRef VPRoundedRectPathCreate(CGSize size, CGFloat radius) {
 
 #pragma mark - VPProviderCellView
 
+static double const kVPPulseFPS = 15.0;
+
+/* YES when the view's window is at least partly on a screen. The pill's
+ * auto-hide slides it fully past the right edge, so its frame no longer
+ * intersects any screen; repainting it then is wasted work. */
+static BOOL VPViewIsOnScreen(NSView *view) {
+    NSWindow *w = view.window;
+    if (!w || !w.isVisible) return NO;
+    for (NSScreen *s in NSScreen.screens) {
+        if (NSIntersectsRect(NSInsetRect(w.frame, 1, 1), s.frame)) return YES;
+    }
+    return NO;
+}
+
 @interface VPProviderCellView ()
 @property (nonatomic) CGFloat pulsePhase;
 /* Slow breathing pulse on the glyph itself while working (CEO feedback,
@@ -147,6 +166,7 @@ CGPathRef VPRoundedRectPathCreate(CGSize size, CGFloat radius) {
     if (_working == working) return;
     _working = working;
     [self updateAnimationTimer];
+    self.needsDisplay = YES; /* glyph colour depends on it */
 }
 
 - (void)setWaiting:(BOOL)waiting {
@@ -156,10 +176,16 @@ CGPathRef VPRoundedRectPathCreate(CGSize size, CGFloat radius) {
 }
 
 - (void)updateAnimationTimer {
-    BOOL needsTimer = self.working || self.waiting;
+    /* Only "waiting for you" animates (outer ring pulse). The working-state
+     * glyph breath was removed (CEO, 18-nov-2026: "eliminamos el parpadeo del
+     * logo... no tiene sentido") -- it ran most of the day and was the
+     * app's main CPU cost. */
+    BOOL needsTimer = self.waiting;
     if (needsTimer && !self.animationTimer) {
         __weak typeof(self) weakSelf = self;
-        self.animationTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 30.0 repeats:YES block:^(NSTimer *_Nonnull timer) {
+        /* 15 fps (was 30, PR136 profiling 18-nov-2026): a 3 s breath and a
+         * 1.4 s pulse stay smooth at 15 and cost half the redraws. */
+        self.animationTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / kVPPulseFPS repeats:YES block:^(NSTimer *_Nonnull timer) {
             [weakSelf tick];
         }];
     } else if (!needsTimer && self.animationTimer) {
@@ -175,15 +201,17 @@ CGPathRef VPRoundedRectPathCreate(CGSize size, CGFloat radius) {
     /* Working: the glyph breathes up to the provider's brand colour and back
      * every 3s, instead of the ring spinning (CEO feedback, 18-sep-2026). */
     if (self.working) {
-        self.workingPulsePhase += (2 * M_PI) / (3.0 * 30);
+        self.workingPulsePhase += (2 * M_PI) / (3.0 * kVPPulseFPS);
         if (self.workingPulsePhase > 2 * M_PI) self.workingPulsePhase -= 2 * M_PI;
     }
     /* Pulse: 1.4s ease-in-out cycle between full opacity and .35, like `.pulse`. */
     if (self.waiting) {
-        self.pulsePhase += (2 * M_PI) / (1.4 * 30);
+        self.pulsePhase += (2 * M_PI) / (1.4 * kVPPulseFPS);
         if (self.pulsePhase > 2 * M_PI) self.pulsePhase -= 2 * M_PI;
     }
-    self.needsDisplay = YES;
+    /* The pill spends most of its life slid off-screen (auto-hide). Keep the
+     * phase moving but skip the repaint nobody can see (PR136). */
+    if (VPViewIsOnScreen(self)) self.needsDisplay = YES;
 }
 
 - (CGFloat)pulseAlpha {
@@ -298,9 +326,11 @@ static NSColor *VPWorkingPulseColor(VPGlyphKind kind) {
     NSColor *glyphColor = self.installed
         ? (self.stale ? [[VPPalette textPrimary] colorWithAlphaComponent:0.6] : [VPPalette textPrimary])
         : [[VPPalette textPrimary] colorWithAlphaComponent:0.4];
-    if (self.working) {
-        glyphColor = [glyphColor blendedColorWithFraction:self.workingPulseAmount
-                                                    ofColor:VPWorkingPulseColor(self.kind)];
+    /* Working = glyph steadily lit in the provider's colour, no animation
+     * (CEO, 18-nov-2026: "cuando está trabajando ponlo encendido... no
+     * parpadeando"). Repaints only when the working flag flips. */
+    if (self.working && self.installed) {
+        glyphColor = VPWorkingPulseColor(self.kind);
     }
     CGContextSaveGState(ctx);
     CGContextTranslateCTM(ctx, glyphRect.origin.x, glyphRect.origin.y);
@@ -327,6 +357,212 @@ static NSColor *VPWorkingPulseColor(VPGlyphKind kind) {
 }
 
 @end
+
+#pragma mark - VPWiFiCellView (PR136)
+
+NSString *VPFormatMbps(double mbps) {
+    if (mbps < 0.05) return @"0";
+    NSString *s = mbps < 10 ? [NSString stringWithFormat:@"%.1f", mbps]
+                            : [NSString stringWithFormat:@"%ld", (long)lround(mbps)];
+    return [s stringByReplacingOccurrencesOfString:@"." withString:@","];
+}
+
+/* Green / yellow / red by signal quality -- the same three colours the usage
+ * rings use, so "green = fine, red = act" reads the same across the pill. */
+static NSColor *VPWiFiQualityColor(VPWiFiQuality q) {
+    switch (q) {
+        case VPWiFiQualityGood: return [VPPalette ample];
+        case VPWiFiQualityFair: return [VPPalette watch];
+        case VPWiFiQualityPoor: return [VPPalette critical];
+        case VPWiFiQualityNone: default: return [[NSColor whiteColor] colorWithAlphaComponent:0.3];
+    }
+}
+
+/* Classic WiFi fan: a dot and three arcs opening upwards, stroked with round
+ * caps. Drawn in a flipped (y-down) box of side `s` at `origin`. */
+static void VPDrawWiFiGlyph(CGContextRef ctx, CGPoint origin, CGFloat s, NSColor *color) {
+    CGPoint c = CGPointMake(origin.x + s / 2, origin.y + s * 0.86);
+    CGFloat lw = MAX(1.0, s * 0.12);
+    CGContextSaveGState(ctx);
+    CGContextSetStrokeColorWithColor(ctx, color.CGColor);
+    CGContextSetFillColorWithColor(ctx, color.CGColor);
+    CGContextSetLineWidth(ctx, lw);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGFloat radii[3] = { s * 0.30, s * 0.54, s * 0.78 };
+    for (int i = 0; i < 3; i++) {
+        CGContextAddArc(ctx, c.x, c.y, radii[i], -3 * M_PI / 4, -M_PI / 4, 0);
+        CGContextStrokePath(ctx);
+    }
+    CGFloat dot = lw * 1.2;
+    CGContextFillEllipseInRect(ctx, CGRectMake(c.x - dot / 2, c.y - dot / 2, dot, dot));
+    CGContextRestoreGState(ctx);
+}
+
+@interface VPWiFiCellView ()
+@property (nonatomic, strong, nullable) NSTimer *measureTimer;
+@property (nonatomic) CGFloat measurePhase;
+@end
+
+@implementation VPWiFiCellView
+
++ (CGFloat)heightForMode:(VPWiFiDisplayMode)mode {
+    switch (mode) {
+        case VPWiFiDisplayModeRingOnly: return VPLayout.ringDiameter;
+        case VPWiFiDisplayModeSignal:
+        case VPWiFiDisplayModeLink: return VPLayout.ringDiameter + VPLayout.ringToLabelGap + VPLayout.labelHeight;
+        case VPWiFiDisplayModeTraffic:
+        default: return VPLayout.ringDiameter + VPLayout.ringToLabelGap + VPLayout.labelHeight * 2;
+    }
+}
+
+- (BOOL)isFlipped { return YES; }
+
+- (void)dealloc { [_measureTimer invalidate]; }
+
+- (void)setReading:(VPWiFiReading *)reading {
+    _reading = reading;
+    /* Off-screen (auto-hidden) pill: keep the data, skip the paint. The
+     * reveal itself redraws the window, so the ring is current on arrival. */
+    if (VPViewIsOnScreen(self) || !reading) self.needsDisplay = YES;
+}
+
+/* Slow breathing glyph only while a speed test runs -- the timer exists for
+ * those ~15 s and is gone otherwise, so the idle cell costs no redraws. */
+- (void)setMeasuring:(BOOL)measuring {
+    if (_measuring == measuring) return;
+    _measuring = measuring;
+    if (measuring && !self.measureTimer) {
+        __weak typeof(self) weakSelf = self;
+        self.measureTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 20.0 repeats:YES block:^(NSTimer *_Nonnull t) {
+            typeof(self) s = weakSelf;
+            s.measurePhase += (2 * M_PI) / (1.6 * 20);
+            if (VPViewIsOnScreen(s)) s.needsDisplay = YES;
+        }];
+    } else if (!measuring) {
+        [self.measureTimer invalidate];
+        self.measureTimer = nil;
+        self.measurePhase = 0;
+    }
+    self.needsDisplay = YES;
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    CGContextRef ctx = NSGraphicsContext.currentContext.CGContext;
+    if (!ctx) return;
+    VPWiFiReading *r = self.reading;
+    VPWiFiQuality q = r ? r.quality : VPWiFiQualityNone;
+
+    CGRect ringRect = CGRectMake((self.bounds.size.width - VPLayout.ringDiameter) / 2, 0,
+                                  VPLayout.ringDiameter, VPLayout.ringDiameter);
+    CGPoint center = CGPointMake(CGRectGetMidX(ringRect), CGRectGetMidY(ringRect));
+
+    CGContextSaveGState(ctx);
+    CGContextSetStrokeColorWithColor(ctx, [VPPalette ringTrack].CGColor);
+    CGContextSetLineWidth(ctx, VPLayout.ringStroke);
+    CGContextAddArc(ctx, center.x, center.y, VPLayout.ringRadius, 0, 2 * M_PI, 0);
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
+
+    double fraction = r ? r.signalFraction : 0;
+    NSColor *arcColor = VPWiFiQualityColor(q);
+    /* Link view: ring and number tell the same story -- arc = link rate on
+     * the 0..900 Mb/s scale, coloured by the same 150/400 cuts as the card. */
+    if (self.mode == VPWiFiDisplayModeLink && q != VPWiFiQualityNone) {
+        fraction = MAX(0, MIN(1, r.linkRateMbps / 900.0));
+        arcColor = r.linkRateMbps >= 400 ? [VPPalette ample]
+                 : r.linkRateMbps >= 150 ? [VPPalette watch] : [VPPalette critical];
+    }
+    if (fraction > 0) {
+        CGContextSaveGState(ctx);
+        CGContextSetStrokeColorWithColor(ctx, arcColor.CGColor);
+        CGContextSetLineWidth(ctx, VPLayout.ringStroke);
+        CGContextSetLineCap(ctx, kCGLineCapRound);
+        CGContextAddArc(ctx, center.x, center.y, VPLayout.ringRadius, -M_PI / 2, -M_PI / 2 + 2 * M_PI * fraction, 0);
+        CGContextStrokePath(ctx);
+        CGContextRestoreGState(ctx);
+    }
+
+    NSColor *glyphColor = (q == VPWiFiQualityNone) ? [[VPPalette textPrimary] colorWithAlphaComponent:0.4]
+                                                   : [VPPalette textPrimary];
+    if (self.measuring) {
+        CGFloat t = (cos(self.measurePhase) + 1) / 2;
+        glyphColor = [glyphColor colorWithAlphaComponent:0.3 + 0.7 * t];
+    }
+    CGFloat gs = VPLayout.glyphSize * 1.05;
+    /* Optical centring: the fan's ink spans 0.02s..0.93s of its box (outer
+     * arc top incl. stroke to dot bottom), so its centre sits at ~0.476s;
+     * nudge down by the difference. The earlier -0.12s lift put it visibly
+     * high in the ring (CEO, 18-nov-2026). */
+    VPDrawWiFiGlyph(ctx, CGPointMake(center.x - gs / 2, center.y - gs / 2 + gs * 0.024), gs, glyphColor);
+
+    if (self.mode == VPWiFiDisplayModeRingOnly) return;
+
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:VPLayout.labelFontSize weight:NSFontWeightMedium],
+        NSForegroundColorAttributeName: [VPPalette textPrimary]
+    };
+    NSDictionary *dimAttrs = @{
+        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:VPLayout.labelFontSize weight:NSFontWeightMedium],
+        NSForegroundColorAttributeName: [VPPalette textSecondary]
+    };
+    NSArray<NSString *> *lines;
+    BOOL connected = (q != VPWiFiQualityNone);
+    if (self.mode == VPWiFiDisplayModeSignal) {
+        lines = @[connected ? [NSString stringWithFormat:@"%ld", (long)r.rssi] : @"—"];
+    } else if (self.mode == VPWiFiDisplayModeLink) {
+        lines = @[connected ? [NSString stringWithFormat:@"%.0f", r.linkRateMbps] : @"—"];
+    } else {
+        lines = connected ? @[[@"↓" stringByAppendingString:VPFormatMbps(r.downMbps)],
+                              [@"↑" stringByAppendingString:VPFormatMbps(r.upMbps)]]
+                          : @[@"—"];
+    }
+    CGFloat y = VPLayout.ringDiameter + VPLayout.ringToLabelGap;
+    for (NSString *line in lines) {
+        NSSize size = [line sizeWithAttributes:attrs];
+        [line drawInRect:CGRectMake((self.bounds.size.width - size.width) / 2, y, size.width, VPLayout.labelHeight)
+          withAttributes:(connected ? attrs : dimAttrs)];
+        y += VPLayout.labelHeight;
+    }
+}
+
+@end
+
+#pragma mark - VPCardGauge
+
+@implementation VPCardGauge
+@end
+
+static VPCardGauge *VPMakeGauge(NSString *label, NSString *value, double v, double lo, double hi,
+                                double cutLow, double cutHigh, BOOL feminine) {
+    VPCardGauge *g = [VPCardGauge new];
+    g.label = label;
+    g.value = value;
+    g.position = (v - lo) / (hi - lo);
+    g.cutLow = (cutLow - lo) / (hi - lo);
+    g.cutHigh = (cutHigh - lo) / (hi - lo);
+    if (v >= cutHigh) { g.verdict = feminine ? @"Buena" : @"Bueno"; g.color = [VPPalette ample]; }
+    else if (v >= cutLow) { g.verdict = @"Regular"; g.color = [VPPalette watch]; }
+    else { g.verdict = feminine ? @"Mala" : @"Malo"; g.color = [VPPalette critical]; }
+    return g;
+}
+
+NSArray<VPCardGauge *> *VPWiFiGauges(VPWiFiReading *r) {
+    if (!r || r.quality == VPWiFiQualityNone) return @[];
+    NSMutableArray *out = [NSMutableArray array];
+    [out addObject:VPMakeGauge(@"Señal", [NSString stringWithFormat:@"%ld dBm", (long)r.rssi],
+                               r.rssi, -90, -30, -70, -60, YES)];
+    [out addObject:VPMakeGauge(@"Enlace con el router", [NSString stringWithFormat:@"%.0f Mb/s", r.linkRateMbps],
+                               r.linkRateMbps, 0, 900, 150, 400, NO)];
+    if (r.noise != 0) {
+        double snr = r.rssi - r.noise;
+        [out addObject:VPMakeGauge(@"Margen sobre el ruido", [NSString stringWithFormat:@"%.0f dB", snr],
+                                   snr, 0, 45, 15, 25, NO)];
+    }
+    return out;
+}
+
+static CGFloat const kVPGaugeStripHeight = 3;
+static CGFloat const kVPGaugeMarker = 7;
 
 #pragma mark - VPTooltipCardView
 
@@ -392,6 +628,23 @@ static BOOL VPRowNeedsStackedReset(VPLimitRow *row, CGFloat contentWidth) {
     return total + VPLayout.cardPaddingBottom;
 }
 
++ (CGFloat)heightForGauges:(NSUInteger)gauges infoRows:(NSUInteger)rows {
+    CGFloat h = VPLayout.cardPaddingTop + VPLayout.cardTitleHeight;
+    h += gauges * (VPLayout.cardRowSpacingTop + 2 + VPLayout.cardRowLabelHeight + VPLayout.cardBarGap + kVPGaugeMarker);
+    if (gauges > 0 && rows > 0) h += VPLayout.cardSectionGap + 1; /* hairline between gauges and plain rows */
+    h += rows * (VPLayout.cardRowSpacingTop + VPLayout.cardRowLabelHeight);
+    return h + VPLayout.cardPaddingBottom;
+}
+
++ (CGFloat)heightForInfoRows:(NSUInteger)count signalBar:(BOOL)signalBar {
+    CGFloat h = VPLayout.cardPaddingTop + VPLayout.cardTitleHeight;
+    if (signalBar) {
+        h += VPLayout.cardRowSpacingTop + VPLayout.cardRowLabelHeight + VPLayout.cardBarGap + VPLayout.cardBarHeight;
+    }
+    h += count * (VPLayout.cardRowSpacingTop + VPLayout.cardRowLabelHeight);
+    return h + VPLayout.cardPaddingBottom;
+}
+
 - (CGRect)centeredVertically:(CGRect)rect textHeight:(CGFloat)textHeight {
     return CGRectMake(rect.origin.x, rect.origin.y + (rect.size.height - textHeight) / 2, rect.size.width, textHeight);
 }
@@ -433,14 +686,18 @@ static BOOL VPRowNeedsStackedReset(VPLimitRow *row, CGFloat contentWidth) {
     /* Title: glyph + text. */
     CGFloat glyphSize = 14;
     CGRect glyphRect = CGRectMake(x, y + (VPLayout.cardTitleHeight - glyphSize) / 2, glyphSize, glyphSize);
-    CGContextSaveGState(ctx);
-    CGContextTranslateCTM(ctx, glyphRect.origin.x, glyphRect.origin.y);
-    CGPathRef titleGlyphPath = VPGlyphPathCreateFitted(self.glyph, glyphRect.size);
-    CGContextAddPath(ctx, titleGlyphPath);
-    CGPathRelease(titleGlyphPath);
-    CGContextSetFillColorWithColor(ctx, [VPPalette textPrimary].CGColor);
-    CGContextFillPath(ctx);
-    CGContextRestoreGState(ctx);
+    if (self.infoRows) {
+        VPDrawWiFiGlyph(ctx, CGPointMake(glyphRect.origin.x, glyphRect.origin.y - 1), glyphSize, [VPPalette textPrimary]);
+    } else {
+        CGContextSaveGState(ctx);
+        CGContextTranslateCTM(ctx, glyphRect.origin.x, glyphRect.origin.y);
+        CGPathRef titleGlyphPath = VPGlyphPathCreateFitted(self.glyph, glyphRect.size);
+        CGContextAddPath(ctx, titleGlyphPath);
+        CGPathRelease(titleGlyphPath);
+        CGContextSetFillColorWithColor(ctx, [VPPalette textPrimary].CGColor);
+        CGContextFillPath(ctx);
+        CGContextRestoreGState(ctx);
+    }
 
     NSDictionary *titleAttrs = @{
         NSFontAttributeName: [NSFont systemFontOfSize:12 weight:NSFontWeightMedium],
@@ -478,6 +735,107 @@ static BOOL VPRowNeedsStackedReset(VPLimitRow *row, CGFloat contentWidth) {
         };
         [self.accountEmail drawAtPoint:CGPointMake(x, y) withAttributes:emailAttrs];
         y += VPLayout.cardRowLabelHeight;
+    }
+
+    /* WiFi card (PR136): signal bar, then "label ... value" rows. */
+    if (self.infoRows) {
+        NSDictionary *labelAttrs = @{
+            NSFontAttributeName: [NSFont systemFontOfSize:10],
+            NSForegroundColorAttributeName: [VPPalette textSecondary]
+        };
+        NSDictionary *valueAttrs = @{
+            NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:10 weight:NSFontWeightRegular],
+            NSForegroundColorAttributeName: [VPPalette textPrimary]
+        };
+        if (self.showsSignalBar) {
+            y += VPLayout.cardRowSpacingTop;
+            [@"Señal" drawAtPoint:CGPointMake(x, y) withAttributes:valueAttrs];
+            if (self.signalText.length) {
+                NSSize sz = [self.signalText sizeWithAttributes:valueAttrs];
+                [self.signalText drawAtPoint:CGPointMake(x + contentWidth - sz.width, y) withAttributes:valueAttrs];
+            }
+            y += VPLayout.cardRowLabelHeight + VPLayout.cardBarGap;
+            CGRect barRect = CGRectMake(x, y, contentWidth, VPLayout.cardBarHeight);
+            CGPathRef track = CGPathCreateWithRoundedRect(barRect, barRect.size.height / 2, barRect.size.height / 2, NULL);
+            CGContextSaveGState(ctx);
+            CGContextAddPath(ctx, track);
+            CGContextSetFillColorWithColor(ctx, [VPPalette barTrack].CGColor);
+            CGContextFillPath(ctx);
+            CGContextRestoreGState(ctx);
+            CGPathRelease(track);
+            CGFloat f = MAX(0, MIN(1, self.signalFraction));
+            if (f > 0 && self.signalColor) {
+                CGRect fillRect = CGRectMake(x, y, MAX(barRect.size.height, contentWidth * f), barRect.size.height);
+                CGPathRef fill = CGPathCreateWithRoundedRect(fillRect, fillRect.size.height / 2, fillRect.size.height / 2, NULL);
+                CGContextSaveGState(ctx);
+                CGContextAddPath(ctx, fill);
+                CGContextSetFillColorWithColor(ctx, self.signalColor.CGColor);
+                CGContextFillPath(ctx);
+                CGContextRestoreGState(ctx);
+                CGPathRelease(fill);
+            }
+            y += VPLayout.cardBarHeight;
+        }
+        /* Gauges: "Label .... value · Verdict" + red|yellow|green strip with
+         * a marker at the reading. Colours at 45% so the marker leads. */
+        for (VPCardGauge *g in self.gauges) {
+            y += VPLayout.cardRowSpacingTop + 2;
+            [g.label drawAtPoint:CGPointMake(x, y) withAttributes:labelAttrs];
+            NSDictionary *verdictAttrs = @{
+                NSFontAttributeName: [NSFont systemFontOfSize:10 weight:NSFontWeightSemibold],
+                NSForegroundColorAttributeName: g.color
+            };
+            NSString *verdict = g.verdict ?: @"";
+            NSString *valueText = [g.value stringByAppendingString:@"  "];
+            NSSize vs = [verdict sizeWithAttributes:verdictAttrs];
+            NSSize ts = [valueText sizeWithAttributes:valueAttrs];
+            [verdict drawAtPoint:CGPointMake(x + contentWidth - vs.width, y) withAttributes:verdictAttrs];
+            [valueText drawAtPoint:CGPointMake(x + contentWidth - vs.width - ts.width, y) withAttributes:valueAttrs];
+            y += VPLayout.cardRowLabelHeight + VPLayout.cardBarGap;
+
+            CGFloat stripY = y + (kVPGaugeMarker - kVPGaugeStripHeight) / 2;
+            double cuts[4] = { 0, MAX(0, MIN(1, g.cutLow)), MAX(0, MIN(1, g.cutHigh)), 1 };
+            NSColor *segColors[3] = { [VPPalette critical], [VPPalette watch], [VPPalette ample] };
+            for (int s = 0; s < 3; s++) {
+                CGFloat x0 = x + contentWidth * cuts[s];
+                CGFloat x1 = x + contentWidth * cuts[s + 1];
+                if (x1 - x0 < 0.5) continue;
+                CGRect seg = CGRectMake(x0 + (s > 0 ? 1 : 0), stripY, x1 - x0 - (s > 0 ? 1 : 0), kVPGaugeStripHeight);
+                CGContextSaveGState(ctx);
+                CGContextSetFillColorWithColor(ctx, [segColors[s] colorWithAlphaComponent:0.45].CGColor);
+                CGContextFillRect(ctx, seg);
+                CGContextRestoreGState(ctx);
+            }
+            CGFloat mx = x + contentWidth * MAX(0, MIN(1, g.position));
+            mx = MAX(x + kVPGaugeMarker / 2, MIN(x + contentWidth - kVPGaugeMarker / 2, mx));
+            CGContextSaveGState(ctx);
+            CGContextSetFillColorWithColor(ctx, [NSColor whiteColor].CGColor);
+            CGContextSetStrokeColorWithColor(ctx, [VPPalette notchBlack].CGColor);
+            CGContextSetLineWidth(ctx, 1.5);
+            CGRect dot = CGRectMake(mx - kVPGaugeMarker / 2, y, kVPGaugeMarker, kVPGaugeMarker);
+            CGContextAddEllipseInRect(ctx, dot);
+            CGContextDrawPath(ctx, kCGPathFillStroke);
+            CGContextRestoreGState(ctx);
+            y += kVPGaugeMarker;
+        }
+        if (self.gauges.count > 0 && self.infoRows.count > 0) {
+            y += VPLayout.cardSectionGap;
+            CGContextSaveGState(ctx);
+            CGContextSetFillColorWithColor(ctx, [[NSColor whiteColor] colorWithAlphaComponent:0.10].CGColor);
+            CGContextFillRect(ctx, CGRectMake(x, y, contentWidth, 1));
+            CGContextRestoreGState(ctx);
+            y += 1;
+        }
+        for (NSArray<NSString *> *row in self.infoRows) {
+            y += VPLayout.cardRowSpacingTop;
+            NSString *label = row.count > 0 ? row[0] : @"";
+            NSString *value = row.count > 1 ? row[1] : @"";
+            [label drawAtPoint:CGPointMake(x, y) withAttributes:labelAttrs];
+            NSSize sz = [value sizeWithAttributes:valueAttrs];
+            [value drawAtPoint:CGPointMake(x + contentWidth - sz.width, y) withAttributes:valueAttrs];
+            y += VPLayout.cardRowLabelHeight;
+        }
+        return;
     }
 
     if (self.emptyMessage) {
@@ -566,7 +924,15 @@ static BOOL VPRowNeedsStackedReset(VPLimitRow *row, CGFloat contentWidth) {
 @interface VPNotchContentView ()
 @property (nonatomic, strong) NSTrackingArea *claudeTrackingArea;
 @property (nonatomic, strong) NSTrackingArea *codexTrackingArea;
+@property (nonatomic, strong) NSTrackingArea *wifiTrackingArea;
 @end
+
+/* Space taken by the AI/WiFi section separator: a short hairline with
+ * breathing room above and below (PR136). Only present when both sections
+ * are visible. */
+static CGFloat VPSectionSeparatorHeight(void) {
+    return VPLayout.dividerGap * 2 + VPLayout.dividerThickness;
+}
 
 @implementation VPNotchContentView
 
@@ -579,8 +945,12 @@ static BOOL VPRowNeedsStackedReset(VPLimitRow *row, CGFloat contentWidth) {
         _claudeCell.kind = VPGlyphKindClaude;
         _codexCell.kind = VPGlyphKindOpenAI;
         _codexCell.installed = NO;
+        _wifiCell = [[VPWiFiCellView alloc] initWithFrame:NSZeroRect];
+        _wifiCell.mode = VPWiFiDisplayModeTraffic;
+        _wifiCell.hidden = YES;
         [self addSubview:_claudeCell];
         [self addSubview:_codexCell];
+        [self addSubview:_wifiCell];
         [self layoutCells];
         [self rebuildTrackingAreas];
     }
@@ -606,16 +976,36 @@ static BOOL VPRowNeedsStackedReset(VPLimitRow *row, CGFloat contentWidth) {
     return (self.claudeCell.hidden ? 0 : 1) + (self.codexCell.hidden ? 0 : 1);
 }
 
-- (CGFloat)cellsStackHeight {
+- (CGFloat)aiStackHeight {
     NSInteger n = self.visibleCellCount;
     return n > 0 ? (VPLayout.cellHeight * n + VPLayout.cellGap * (n - 1)) : 0;
+}
+
+- (BOOL)showsSectionSeparator {
+    return self.visibleCellCount > 0 && !self.wifiCell.hidden;
+}
+
+- (CGFloat)cellsStackHeight {
+    CGFloat h = self.aiStackHeight;
+    if (!self.wifiCell.hidden) {
+        if (self.showsSectionSeparator) h += VPSectionSeparatorHeight();
+        h += [VPWiFiCellView heightForMode:self.wifiCell.mode];
+    }
+    return h;
+}
+
+- (CGFloat)pillTotalHeight {
+    return VPLayout.curl * 2 + VPLayout.paddingTop + self.cellsStackHeight
+         + VPLayout.dividerGap * 2 + VPLayout.dividerThickness + VPLayout.footerHeight
+         + VPLayout.paddingBottom;
 }
 
 - (void)layoutCells {
     CGFloat cellWidth = VPLayout.pillDepth;
     CGFloat cellHeight = VPLayout.cellHeight;
     CGFloat x = 0;
-    CGFloat y = VPLayout.curl + VPLayout.paddingTop;
+    CGFloat top = VPLayout.curl + VPLayout.paddingTop;
+    CGFloat y = top;
     if (!self.claudeCell.hidden) {
         self.claudeCell.frame = CGRectMake(x, y, cellWidth, cellHeight);
         y += cellHeight + VPLayout.cellGap;
@@ -623,6 +1013,29 @@ static BOOL VPRowNeedsStackedReset(VPLimitRow *row, CGFloat contentWidth) {
     if (!self.codexCell.hidden) {
         self.codexCell.frame = CGRectMake(x, y, cellWidth, cellHeight);
     }
+    if (!self.wifiCell.hidden) {
+        CGFloat wy = top + self.aiStackHeight + (self.showsSectionSeparator ? VPSectionSeparatorHeight() : 0);
+        self.wifiCell.frame = CGRectMake(x, wy, cellWidth, [VPWiFiCellView heightForMode:self.wifiCell.mode]);
+    }
+}
+
+- (BOOL)isWiFiVisible { return !self.wifiCell.hidden; }
+- (void)setWifiVisible:(BOOL)visible {
+    if (self.wifiCell.hidden == !visible) return;
+    self.wifiCell.hidden = !visible;
+    [self layoutCells];
+    [self rebuildTrackingAreas];
+    self.needsDisplay = YES;
+}
+
+- (VPWiFiDisplayMode)wifiMode { return self.wifiCell.mode; }
+- (void)setWifiMode:(VPWiFiDisplayMode)mode {
+    if (self.wifiCell.mode == mode) return;
+    self.wifiCell.mode = mode;
+    self.wifiCell.needsDisplay = YES;
+    [self layoutCells];
+    [self rebuildTrackingAreas];
+    self.needsDisplay = YES;
 }
 
 /* Y (en las coordenadas de esta vista, flipped) del borde superior de la
@@ -677,8 +1090,18 @@ static BOOL VPRowNeedsStackedReset(VPLimitRow *row, CGFloat contentWidth) {
 - (void)rebuildTrackingAreas {
     if (self.claudeTrackingArea) [self removeTrackingArea:self.claudeTrackingArea];
     if (self.codexTrackingArea) [self removeTrackingArea:self.codexTrackingArea];
+    if (self.wifiTrackingArea) [self removeTrackingArea:self.wifiTrackingArea];
     self.claudeTrackingArea = nil;
     self.codexTrackingArea = nil;
+    self.wifiTrackingArea = nil;
+    if (!self.wifiCell.hidden) {
+        NSTrackingArea *wifiArea = [[NSTrackingArea alloc] initWithRect:self.wifiCell.frame
+            options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways)
+            owner:self
+            userInfo:@{@"provider": @(VPHoverWiFi)}];
+        [self addTrackingArea:wifiArea];
+        self.wifiTrackingArea = wifiArea;
+    }
 
     if (!self.claudeCell.hidden) {
         NSTrackingArea *claudeArea = [[NSTrackingArea alloc] initWithRect:self.claudeCell.frame
@@ -748,6 +1171,18 @@ static BOOL VPRowNeedsStackedReset(VPLimitRow *row, CGFloat contentWidth) {
     /* Separador entre los dos anillos y el icono de ajustes (CEO feedback,
      * 18-sep-2026: "un divider y debajo un icono de settings"), mismo tono
      * que el track de los anillos para no competir con ellos. */
+    /* AI / WiFi section separator (PR136): shorter and fainter than the
+     * footer divider below, so it reads as "another group" and is never
+     * mistaken for the draggable handle. */
+    if (self.showsSectionSeparator) {
+        CGFloat sy = VPLayout.curl + VPLayout.paddingTop + self.aiStackHeight + VPLayout.dividerGap;
+        CGFloat inset = self.bounds.size.width * 0.32;
+        CGContextSaveGState(ctx);
+        CGContextSetFillColorWithColor(ctx, [[NSColor whiteColor] colorWithAlphaComponent:0.12].CGColor);
+        CGContextFillRect(ctx, CGRectMake(inset, sy, self.bounds.size.width - inset * 2, VPLayout.dividerThickness));
+        CGContextRestoreGState(ctx);
+    }
+
     CGFloat dividerY = [self dividerTopY];
     CGRect dividerRect = CGRectMake(VPLayout.cellGap, dividerY,
                                      self.bounds.size.width - VPLayout.cellGap * 2, VPLayout.dividerThickness);
@@ -779,6 +1214,16 @@ static BOOL VPRowNeedsStackedReset(VPLimitRow *row, CGFloat contentWidth) {
 
 #pragma mark - VPSliderMenuItemView
 
+/* Settings menu at 80% (CEO, 18-nov-2026: "esa ventana no se vea tan
+ * grande... reducirla a un 20 por 100. Todos los números, todo el tamaño").
+ * NSMenu sizes rows, checkmarks and submenu arrows from its font, so one
+ * smaller font shrinks the whole menu; the custom slider rows and the quit
+ * icon are scaled by the same factor by hand. */
+static CGFloat const kVPMenuScale = 0.8;
+static NSFont *VPCompactMenuFont(void) {
+    return [NSFont menuFontOfSize:[NSFont menuFontOfSize:0].pointSize * kVPMenuScale];
+}
+
 /* A labeled NSSlider embedded as an NSMenuItem's view (the same pattern
  * macOS's own volume/brightness menu-bar items use) -- CEO request,
  * 18-sep-2026: "con un slider... ajustar la transparencia", and later the
@@ -794,17 +1239,17 @@ static BOOL VPRowNeedsStackedReset(VPLimitRow *row, CGFloat contentWidth) {
     self = [super initWithFrame:frameRect];
     if (self) {
         _label = [NSTextField labelWithString:@""];
-        _label.font = [NSFont menuFontOfSize:0];
+        _label.font = VPCompactMenuFont();
         _label.textColor = [NSColor secondaryLabelColor];
-        _label.frame = CGRectMake(18, frameRect.size.height - 18, frameRect.size.width - 32, 16);
+        _label.frame = CGRectMake(14, frameRect.size.height - 15, frameRect.size.width - 26, 13);
         [self addSubview:_label];
 
         /* CEO feedback, 18-sep-2026: the default control size's knob reads as
          * too big for a compact menu row -- small, like the system's own
          * volume/brightness menu-bar sliders, not a full-size Aqua control. */
-        _slider = [[NSSlider alloc] initWithFrame:CGRectMake(18, 6, frameRect.size.width - 32, 16)];
-        _slider.controlSize = NSControlSizeSmall;
-        [_slider.cell setControlSize:NSControlSizeSmall];
+        _slider = [[NSSlider alloc] initWithFrame:CGRectMake(14, 4, frameRect.size.width - 26, 14)];
+        _slider.controlSize = NSControlSizeMini;
+        [_slider.cell setControlSize:NSControlSizeMini];
         [self addSubview:_slider];
     }
     return self;
@@ -832,6 +1277,10 @@ static BOOL VPRowNeedsStackedReset(VPLimitRow *row, CGFloat contentWidth) {
 @property (nonatomic, strong, nullable) NSDate *lastNearEdgeAt;
 @property (nonatomic, strong, nullable) NSTimer *autoHideTimer;
 @property (nonatomic) BOOL isDraggingDivider;
+/* PR136: owned here because the on/off toggle lives in this controller's
+ * menu -- hiding the cell and stopping the reads are one action. */
+@property (nonatomic, strong) VPWiFiMonitor *wifiMonitor;
+@property (nonatomic) BOOL wifiHovered;
 @end
 
 @implementation VPNotchWindowController
@@ -856,6 +1305,9 @@ static NSString *const kVPAutoHideDefaultsKey = @"VPPillAutoHide";
 static CGFloat const kVPEdgeHotMargin = 4;    /* how close to the true screen edge counts as "at the edge" */
 static CGFloat const kVPProximityPad = 40;    /* vertical slack around the pill's own band */
 static NSTimeInterval const kVPHideDelay = 0.35; /* grace period before sliding away, avoids flicker */
+/* WiFi cell (PR136): visible + display mode, persisted like the providers. */
+static NSString *const kVPWiFiVisibleDefaultsKey = @"VPProviderVisible.wifi";
+static NSString *const kVPWiFiModeDefaultsKey = @"VPWiFiDisplayMode";
 
 - (instancetype)init {
     self = [super init];
@@ -867,18 +1319,31 @@ static NSTimeInterval const kVPHideDelay = 0.35; /* grace period before sliding 
         NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
         [defaults registerDefaults:@{kVPClaudeVisibleDefaultsKey: @YES, kVPCodexVisibleDefaultsKey: @YES,
                                       kVPOpacityDefaultsKey: @(kVPDefaultOpacity),
-                                      kVPScaleDefaultsKey: @1.0, kVPAutoHideDefaultsKey: @YES}];
+                                      kVPScaleDefaultsKey: @1.0, kVPAutoHideDefaultsKey: @YES,
+                                      kVPWiFiVisibleDefaultsKey: @YES,
+                                      kVPWiFiModeDefaultsKey: @(VPWiFiDisplayModeTraffic)}];
         VPLayout.scale = [defaults doubleForKey:kVPScaleDefaultsKey];
         _autoHideEnabled = [defaults boolForKey:kVPAutoHideDefaultsKey];
         _pillRevealed = YES;
         BOOL claudeVisible = [defaults boolForKey:kVPClaudeVisibleDefaultsKey];
         BOOL codexVisible = [defaults boolForKey:kVPCodexVisibleDefaultsKey];
-        NSInteger visibleCount = (claudeVisible ? 1 : 0) + (codexVisible ? 1 : 0);
+        BOOL wifiVisible = [defaults boolForKey:kVPWiFiVisibleDefaultsKey];
+        NSInteger savedMode = [defaults integerForKey:kVPWiFiModeDefaultsKey];
+        VPWiFiDisplayMode wifiMode = (savedMode >= VPWiFiDisplayModeRingOnly && savedMode <= VPWiFiDisplayModeLink)
+            ? (VPWiFiDisplayMode)savedMode : VPWiFiDisplayModeTraffic;
 
-        CGSize size = CGSizeMake(VPLayout.pillDepth, [VPLayout pillTotalHeightForVisibleCells:visibleCount]);
-        _contentView = [[VPNotchContentView alloc] initWithFrame:CGRectMake(0, 0, size.width, size.height)];
+        _contentView = [[VPNotchContentView alloc] initWithFrame:CGRectMake(0, 0, VPLayout.pillDepth, 100)];
         _contentView.claudeVisible = claudeVisible;
         _contentView.codexVisible = codexVisible;
+        _contentView.wifiMode = wifiMode;
+        _contentView.wifiVisible = wifiVisible;
+        CGSize size = CGSizeMake(VPLayout.pillDepth, _contentView.pillTotalHeight);
+        _contentView.frame = CGRectMake(0, 0, size.width, size.height);
+
+        _wifiMonitor = [VPWiFiMonitor new];
+        __weak typeof(self) weakSelfForWiFi = self;
+        _wifiMonitor.onUpdate = ^{ [weakSelfForWiFi vp_wifiUpdated]; };
+        if (wifiVisible) [_wifiMonitor start];
 
         _panel = [[NSPanel alloc] initWithContentRect:CGRectMake(0, 0, size.width, size.height)
                                              styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
@@ -1005,6 +1470,13 @@ static NSTimeInterval const kVPHideDelay = 0.35; /* grace period before sliding 
     self.pillRevealed = revealed;
     CGRect target = revealed ? self.vp_homeFrame : [self vp_hiddenFrameFromHome:self.vp_homeFrame];
     if (!revealed) [self.tooltipPanel orderOut:nil];
+    /* Cells skip repaints while off-screen (PR136); bring them up to date
+     * as the pill comes back. */
+    if (revealed) {
+        self.contentView.claudeCell.needsDisplay = YES;
+        self.contentView.codexCell.needsDisplay = YES;
+        self.contentView.wifiCell.needsDisplay = YES;
+    }
     if (animated) {
         [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
             ctx.duration = 0.22;
@@ -1030,7 +1502,7 @@ static NSTimeInterval const kVPHideDelay = 0.35; /* grace period before sliding 
         NSString *path = [[NSBundle mainBundle] pathForResource:@"icon-quit" ofType:@"svg"];
         if (path) {
             NSImage *img = [[NSImage alloc] initWithContentsOfFile:path];
-            img.size = NSMakeSize(16, 16);
+            img.size = NSMakeSize(16 * kVPMenuScale, 16 * kVPMenuScale);
             img.template = YES;
             icon = img;
         }
@@ -1045,6 +1517,7 @@ static NSTimeInterval const kVPHideDelay = 0.35; /* grace period before sliding 
  * "esos iconos se pueden copiar tal cual". */
 - (NSMenu *)vp_settingsMenu {
     NSMenu *menu = [NSMenu new];
+    menu.font = VPCompactMenuFont();
 
     NSDictionary *info = [NSBundle mainBundle].infoDictionary;
     NSString *name = info[@"CFBundleName"] ?: @"Codenotch VP";
@@ -1067,11 +1540,42 @@ static NSTimeInterval const kVPHideDelay = 0.35; /* grace period before sliding 
 
     [menu addItem:[NSMenuItem separatorItem]];
 
+    /* WiFi section (PR136). Turning it off hides the cell AND stops every
+     * read -- no timer, no CoreWLAN client (CEO: "que no consuma"). */
+    NSMenuItem *wifiItem = [menu addItemWithTitle:@"WiFi" action:@selector(vp_toggleWiFiVisible:) keyEquivalent:@""];
+    wifiItem.target = self;
+    wifiItem.state = self.contentView.isWiFiVisible ? NSControlStateValueOn : NSControlStateValueOff;
+
+    NSMenuItem *modeParent = [menu addItemWithTitle:@"Vista del WiFi" action:NULL keyEquivalent:@""];
+    NSMenu *modeMenu = [NSMenu new];
+    modeMenu.font = VPCompactMenuFont();
+    NSArray *modes = @[@[@"Solo el anillo", @(VPWiFiDisplayModeRingOnly)],
+                       @[@"Anillo y señal (dBm)", @(VPWiFiDisplayModeSignal)],
+                       @[@"Anillo y enlace con el router (Mb/s)", @(VPWiFiDisplayModeLink)],
+                       @[@"Anillo, bajada y subida (Mb/s)", @(VPWiFiDisplayModeTraffic)]];
+    for (NSArray *m in modes) {
+        NSMenuItem *it = [modeMenu addItemWithTitle:m[0] action:@selector(vp_setWiFiMode:) keyEquivalent:@""];
+        it.target = self;
+        it.tag = [m[1] integerValue];
+        it.state = (self.contentView.wifiMode == it.tag) ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    modeParent.submenu = modeMenu;
+    modeParent.enabled = self.contentView.isWiFiVisible;
+
+    /* The expensive one. Lives only here, two clicks deep, behind a
+     * confirmation -- never on the pill, where a stray click could fire it. */
+    NSString *testTitle = self.wifiMonitor.isSpeedTestRunning ? @"Midiendo velocidad…" : @"Medir velocidad ahora…";
+    NSMenuItem *testItem = [menu addItemWithTitle:testTitle action:@selector(vp_confirmSpeedTest:) keyEquivalent:@""];
+    testItem.target = self;
+    testItem.enabled = self.contentView.isWiFiVisible && !self.wifiMonitor.isSpeedTestRunning;
+
+    [menu addItem:[NSMenuItem separatorItem]];
+
     /* Size + transparency sliders (CEO request, 18-sep-2026: "con un slider
      * o con un control numérico" for transparency, and later the same
      * control for pill size) -- an NSSlider embedded as the menu item's own
      * view, same pattern as the system volume/brightness menu items. */
-    VPSliderMenuItemView *sizeView = [[VPSliderMenuItemView alloc] initWithFrame:CGRectMake(0, 0, 190, 40)];
+    VPSliderMenuItemView *sizeView = [[VPSliderMenuItemView alloc] initWithFrame:CGRectMake(0, 0, 190 * kVPMenuScale, 40 * kVPMenuScale)];
     sizeView.slider.minValue = 0.7;
     sizeView.slider.maxValue = 1.4;
     sizeView.slider.doubleValue = VPLayout.scale;
@@ -1083,7 +1587,7 @@ static NSTimeInterval const kVPHideDelay = 0.35; /* grace period before sliding 
     [menu addItem:sizeItem];
 
     double opacity = self.panel.alphaValue;
-    VPSliderMenuItemView *opacityView = [[VPSliderMenuItemView alloc] initWithFrame:CGRectMake(0, 0, 190, 40)];
+    VPSliderMenuItemView *opacityView = [[VPSliderMenuItemView alloc] initWithFrame:CGRectMake(0, 0, 190 * kVPMenuScale, 40 * kVPMenuScale)];
     opacityView.slider.minValue = 0.5;
     opacityView.slider.maxValue = 1.0;
     opacityView.slider.doubleValue = opacity;
@@ -1124,6 +1628,121 @@ static NSTimeInterval const kVPHideDelay = 0.35; /* grace period before sliding 
     [self vp_relayoutPill];
 }
 
+#pragma mark WiFi (PR136)
+
+/* Validation for menu items whose target is self: AppKit would otherwise
+ * auto-enable everything with an action, ignoring the .enabled set above. */
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (item.action == @selector(vp_confirmSpeedTest:)) {
+        return self.contentView.isWiFiVisible && !self.wifiMonitor.isSpeedTestRunning;
+    }
+    if (item.action == @selector(vp_setWiFiMode:)) {
+        return self.contentView.isWiFiVisible;
+    }
+    return YES;
+}
+
+- (void)vp_toggleWiFiVisible:(id)sender {
+    BOOL newValue = !self.contentView.isWiFiVisible;
+    self.contentView.wifiVisible = newValue;
+    [[NSUserDefaults standardUserDefaults] setBool:newValue forKey:kVPWiFiVisibleDefaultsKey];
+    if (newValue) {
+        [self.wifiMonitor start];
+    } else {
+        [self.wifiMonitor stop];
+        self.contentView.wifiCell.reading = nil;
+        if (self.wifiHovered) [self.tooltipPanel orderOut:nil];
+        self.wifiHovered = NO;
+    }
+    fprintf(stderr, "codenotch-vp: wifi %s\n", newValue ? "on (sampling every 2 s)" : "off (no reads)");
+    [self vp_relayoutPill];
+}
+
+- (void)vp_setWiFiMode:(NSMenuItem *)sender {
+    VPWiFiDisplayMode mode = (VPWiFiDisplayMode)sender.tag;
+    self.contentView.wifiMode = mode;
+    [[NSUserDefaults standardUserDefaults] setInteger:mode forKey:kVPWiFiModeDefaultsKey];
+    [self vp_relayoutPill];
+}
+
+- (void)vp_confirmSpeedTest:(id)sender {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"¿Medir la velocidad ahora?";
+    alert.informativeText = @"La prueba ocupa toda la conexión unos 15 segundos y descarga varios cientos de MB. "
+                            @"Mientras dura, una videollamada o una descarga irán más lentas.";
+    [alert addButtonWithTitle:@"Medir"];
+    [alert addButtonWithTitle:@"Cancelar"];
+    alert.alertStyle = NSAlertStyleInformational;
+    [NSApp activateIgnoringOtherApps:YES];
+    if ([alert runModal] == NSAlertFirstButtonReturn) {
+        [self.wifiMonitor runSpeedTest];
+    }
+}
+
+- (void)vp_wifiUpdated {
+    VPWiFiReading *r = self.wifiMonitor.lastReading;
+    self.contentView.wifiCell.reading = r;
+    self.contentView.wifiCell.measuring = self.wifiMonitor.isSpeedTestRunning;
+    if (self.wifiHovered) [self vp_showWiFiTooltip];
+}
+
+static NSString *VPWiFiQualityWord(VPWiFiQuality q) {
+    switch (q) {
+        case VPWiFiQualityGood: return @"Buena";
+        case VPWiFiQualityFair: return @"Regular";
+        case VPWiFiQualityPoor: return @"Mala";
+        case VPWiFiQualityNone: default: return nil;
+    }
+}
+
+- (void)vp_showWiFiTooltip {
+    VPWiFiReading *r = self.wifiMonitor.lastReading;
+    VPTooltipCardView *card = self.tooltipView;
+    card.glyph = VPGlyphKindClaude; /* unused when infoRows is set */
+    card.accountEmail = nil;
+    card.rows = @[];
+    card.staleRowLabels = [NSSet set];
+    card.emptyMessage = nil;
+
+    NSMutableArray<NSArray<NSString *> *> *rows = [NSMutableArray array];
+    BOOL connected = r && r.quality != VPWiFiQualityNone;
+    if (!connected) {
+        card.title = @"WiFi";
+        card.subtitle = nil;
+        card.showsSignalBar = NO;
+        [rows addObject:@[@"Estado", (r && !r.powerOn) ? @"WiFi apagado" : @"Sin conexión"]];
+    } else {
+        card.title = r.ssid.length ? r.ssid : @"WiFi";
+        card.subtitle = nil; /* the Señal gauge already says it, in colour */
+        card.showsSignalBar = NO; /* replaced by the Señal gauge */
+        [rows addObject:@[@"En uso ahora ↓ / ↑",
+                          [NSString stringWithFormat:@"%@ / %@ Mb/s", VPFormatMbps(r.downMbps), VPFormatMbps(r.upMbps)]]];
+        NSMutableArray *chanParts = [NSMutableArray array];
+        if (r.bandLabel) [chanParts addObject:r.bandLabel];
+        [chanParts addObject:[NSString stringWithFormat:@"canal %ld", (long)r.channel]];
+        if (r.channelWidthMHz) [chanParts addObject:[NSString stringWithFormat:@"ancho %ld MHz", (long)r.channelWidthMHz]];
+        [rows addObject:@[@"Banda", [chanParts componentsJoinedByString:@" · "]]];
+    }
+    card.gauges = VPWiFiGauges(r);
+    NSString *testValue;
+    if (self.wifiMonitor.isSpeedTestRunning) {
+        testValue = @"Midiendo…";
+    } else if (self.wifiMonitor.lastSpeedTest) {
+        VPSpeedTestResult *t = self.wifiMonitor.lastSpeedTest;
+        NSDateFormatter *f = [NSDateFormatter new];
+        f.dateFormat = @"HH:mm";
+        testValue = [NSString stringWithFormat:@"↓%@ ↑%@ · %@", VPFormatMbps(t.downMbps), VPFormatMbps(t.upMbps),
+                     [f stringFromDate:t.date]];
+    } else {
+        testValue = @"Ajustes ▸ Medir";
+    }
+    [rows addObject:@[@"Último test", testValue]];
+    card.infoRows = rows;
+
+    CGFloat height = [VPTooltipCardView heightForGauges:card.gauges.count infoRows:rows.count];
+    [self vp_placeTooltipWithHeight:height anchorCell:self.contentView.wifiCell];
+}
+
 - (void)vp_opacityChanged:(NSSlider *)sender {
     double value = sender.doubleValue;
     self.panel.alphaValue = value;
@@ -1157,8 +1776,8 @@ static NSTimeInterval const kVPHideDelay = 0.35; /* grace period before sliding 
  * new content size, re-run the (scale- and visibility-aware) cell layout
  * and tracking areas, then snap back to the right edge. */
 - (void)vp_relayoutPill {
-    CGSize size = CGSizeMake(VPLayout.pillDepth,
-                              [VPLayout pillTotalHeightForVisibleCells:self.contentView.visibleCellCount]);
+    [self.contentView layoutCells];
+    CGSize size = CGSizeMake(VPLayout.pillDepth, self.contentView.pillTotalHeight);
     [self.panel setContentSize:size];
     [self.contentView layoutCells];
     [self.contentView rebuildTrackingAreas];
@@ -1234,9 +1853,18 @@ static NSTimeInterval const kVPHideDelay = 0.35; /* grace period before sliding 
 
 - (void)notchContentView:(VPNotchContentView *)view hoverChangedProvider:(nullable NSNumber *)providerKind {
     if (!providerKind) {
+        self.wifiHovered = NO;
         [self.tooltipPanel orderOut:nil];
         return;
     }
+    if (providerKind.integerValue == VPHoverWiFi) {
+        self.wifiHovered = YES;
+        [self vp_showWiFiTooltip];
+        return;
+    }
+    self.wifiHovered = NO;
+    self.tooltipView.infoRows = nil;
+    self.tooltipView.gauges = nil;
     VPGlyphKind kind = (VPGlyphKind)providerKind.integerValue;
     if (kind == VPGlyphKindClaude) {
         self.tooltipView.title = @"Uso de Claude";
@@ -1264,6 +1892,10 @@ static NSTimeInterval const kVPHideDelay = 0.35; /* grace period before sliding 
 
 - (void)showTooltipAnchoredAtCell:(VPProviderCellView *)anchorCell rows:(NSArray<VPLimitRow *> *)rows hasEmptyMessage:(BOOL)hasEmptyMessage hasEmailLine:(BOOL)hasEmailLine {
     CGFloat height = [VPTooltipCardView heightForRows:rows hasEmptyMessage:hasEmptyMessage hasEmailLine:hasEmailLine];
+    [self vp_placeTooltipWithHeight:height anchorCell:anchorCell];
+}
+
+- (void)vp_placeTooltipWithHeight:(CGFloat)height anchorCell:(NSView *)anchorCell {
     CGFloat width = VPLayout.cardWidth + VPTooltipCardView.pointerReach;
     self.tooltipView.frame = CGRectMake(0, 0, width, height);
 
