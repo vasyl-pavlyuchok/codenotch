@@ -73,6 +73,21 @@ NS_ASSUME_NONNULL_BEGIN
  * "· desactualizado" instead of shown as if it were current. */
 + (BOOL)cachedFableRowIsStale;
 
+/* Health of Codenotch's own login (CLAUDE_CONFIG_DIR=~/.codenotch-claude).
+ * CEO-reported, 3-dec-2026: the numbers froze for 17 days with no warning.
+ * Anthropic ends an OAuth login after a fixed ~30 days (`loginEnded:
+ * "time_limit"`, tokens wiped, `refreshTokenExpiresAt` in the past); no
+ * refresh can extend it, only a new interactive login. This reports it so
+ * the app can warn BEFORE it happens instead of silently showing old data. */
+typedef NS_ENUM(NSInteger, VPLoginHealth) {
+    VPLoginHealthUnknown = 0,   /* item missing or unreadable */
+    VPLoginHealthOK,
+    VPLoginHealthExpiringSoon,  /* session ends within 3 days */
+    VPLoginHealthEnded,
+};
+/* Runs /usr/bin/security synchronously: call off the main thread. */
++ (VPLoginHealth)dedicatedLoginHealthWithEndsAt:(NSDate *_Nullable *_Nullable)outEndsAt;
+
 /* The account's plan, e.g. "Max 5x" or "Pro" (CEO request, 18-sep-2026: show
  * the subscription type in the Claude hover card). Read first from
  * ~/.claude.json's oauthAccount (rewritten by the CLI on every login, no

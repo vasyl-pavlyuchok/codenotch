@@ -295,6 +295,9 @@ extern NSInteger const VPHoverWiFi;
  * 18-sep-2026), shown on its own line under the Claude card's title. */
 - (void)setClaudeAccountEmail:(nullable NSString *)accountEmail;
 - (void)setCodexCardRows:(NSArray<VPLimitRow *> *)rows installed:(BOOL)installed;
+/* 3-dec-2026: warning about Codenotch's own Claude login (about to end or
+ * ended). Non-nil adds it, highlighted, at the top of the settings menu. */
+- (void)setClaudeLoginWarning:(nullable NSString *)warning;
 
 @end
 

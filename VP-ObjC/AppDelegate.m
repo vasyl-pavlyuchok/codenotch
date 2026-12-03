@@ -43,6 +43,10 @@
 @property (nonatomic) BOOL codexInstalled;
 /* Last card shape written to stderr, so the same shape is not logged twice. */
 @property (nonatomic, copy, nullable) NSString *lastLoggedCardShape;
+/* Login watch (3-dec-2026): last health seen and when we last notified, so
+ * the macOS notification fires on change and then at most every few hours. */
+@property (nonatomic) VPLoginHealth loginHealth;
+@property (nonatomic, strong, nullable) NSDate *lastLoginNotice;
 @end
 
 @implementation VPUsageCoordinator
@@ -210,6 +214,7 @@ static const NSTimeInterval kVPOAuthPollInterval = 2 * 60; /* was 15 min; 20-oct
     [self.window setClaudeAccountEmail:[VPClaudeOAuthUsage accountEmail]];
 
     __weak typeof(self) weakSelf = self;
+    [self checkLoginHealth];
     [VPClaudeOAuthUsage pollWithCompletion:^(NSArray<VPLimitRow *> *rows) {
         /* CEO-reported bug, 18-sep-2026: the card flickered between showing
          * only "Sesión actual" and the full 3-row panel. Root cause — this
@@ -230,6 +235,53 @@ static const NSTimeInterval kVPOAuthPollInterval = 2 * 60; /* was 15 min; 20-oct
         }
         [weakSelf pushClaudeUpdate];
     }];
+}
+
+/* CEO-reported, 3-dec-2026: the dedicated login ended on 16-nov by Anthropic's
+ * fixed ~30-day limit and the card kept showing dimmed, frozen numbers for 17
+ * days with nothing saying why. This cannot be prevented (only a new browser
+ * login renews it), so it is made impossible to miss: 3 days before and once
+ * it has ended, the card's email line says so, the settings menu shows it on
+ * top next to "Renovar login de Claude…", and macOS shows a notification. */
+- (void)checkLoginHealth {
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSDate *endsAt = nil;
+        VPLoginHealth health = [VPClaudeOAuthUsage dedicatedLoginHealthWithEndsAt:&endsAt];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf applyLoginHealth:health endsAt:endsAt];
+        });
+    });
+}
+
+- (void)applyLoginHealth:(VPLoginHealth)health endsAt:(nullable NSDate *)endsAt {
+    NSString *warning = nil;
+    NSTimeInterval repeatEvery = 0;
+    if (health == VPLoginHealthEnded) {
+        warning = @"Login de Claude caducado: los datos no se actualizan";
+        repeatEvery = 4 * 3600;
+    } else if (health == VPLoginHealthExpiringSoon) {
+        double days = MAX(0, endsAt.timeIntervalSinceNow / 86400.0);
+        warning = days < 1 ? @"El login de Claude caduca hoy"
+                           : [NSString stringWithFormat:@"El login de Claude caduca en %.0f día%@", ceil(days), ceil(days) == 1 ? @"" : @"s"];
+        repeatEvery = 24 * 3600;
+    }
+    [self.window setClaudeLoginWarning:warning];
+    [self.window setClaudeAccountEmail:warning ? [warning stringByAppendingString:@" · menú ▸ Renovar"]
+                                               : [VPClaudeOAuthUsage accountEmail]];
+
+    BOOL changed = health != self.loginHealth;
+    self.loginHealth = health;
+    if (!warning) { self.lastLoginNotice = nil; return; }
+    if (!changed && self.lastLoginNotice && [[NSDate date] timeIntervalSinceDate:self.lastLoginNotice] < repeatEvery) return;
+    self.lastLoginNotice = [NSDate date];
+    fprintf(stderr, "codenotch-vp: login watch -> %s\n", warning.UTF8String);
+    NSString *body = [warning stringByAppendingString:@". Renuévalo desde el menú de Codenotch (Renovar login de Claude…)."];
+    NSString *esc = [body stringByReplacingOccurrencesOfString:@"\"" withString:@"'"];
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
+    task.arguments = @[ @"-e", [NSString stringWithFormat:@"display notification \"%@\" with title \"Codenotch VP\" sound name \"Glass\"", esc] ];
+    [task launchAndReturnError:nil];
 }
 
 /* One line on stderr (so it lands in /tmp/codenotch-vp.err.log) whenever the

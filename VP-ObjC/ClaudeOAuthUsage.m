@@ -268,6 +268,28 @@ static NSDate *_Nullable gDedicatedRefreshLast = nil;
     });
 }
 
++ (VPLoginHealth)dedicatedLoginHealthWithEndsAt:(NSDate *_Nullable *_Nullable)outEndsAt {
+    if (outEndsAt) *outEndsAt = nil;
+    NSData *data = [self readCredentialViaSecurityToolForService:kVPDedicatedService];
+    if (!data) return VPLoginHealthUnknown;
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    NSDictionary *oauth = [obj isKindOfClass:[NSDictionary class]] ? ((NSDictionary *)obj)[@"claudeAiOauth"] : nil;
+    if (![oauth isKindOfClass:[NSDictionary class]]) return VPLoginHealthUnknown;
+    NSNumber *endsMs = [oauth[@"refreshTokenExpiresAt"] isKindOfClass:[NSNumber class]] ? oauth[@"refreshTokenExpiresAt"] : nil;
+    NSDate *endsAt = endsMs ? [NSDate dateWithTimeIntervalSince1970:endsMs.doubleValue / 1000.0] : nil;
+    if (outEndsAt) *outEndsAt = endsAt;
+    NSString *access = [oauth[@"accessToken"] isKindOfClass:[NSString class]] ? oauth[@"accessToken"] : @"";
+    NSString *refresh = [oauth[@"refreshToken"] isKindOfClass:[NSString class]] ? oauth[@"refreshToken"] : @"";
+    BOOL ended = (oauth[@"loginEnded"] && oauth[@"loginEnded"] != [NSNull null])
+              || (access.length == 0 && refresh.length == 0)
+              || (endsAt && endsAt.timeIntervalSinceNow <= 0);
+    if (ended) return VPLoginHealthEnded;
+    NSString *override = NSProcessInfo.processInfo.environment[@"VP_LOGIN_WARN_DAYS"]; /* test hook */
+    double warnDays = override.length ? override.doubleValue : 3.0;
+    if (endsAt && endsAt.timeIntervalSinceNow < warnDays * 86400) return VPLoginHealthExpiringSoon;
+    return VPLoginHealthOK;
+}
+
 + (nullable NSDictionary *)readKeychainCredentialData {
     /* Belt: no dialog may ever originate from this process. Called here
      * rather than only at launch so it holds no matter which path gets here

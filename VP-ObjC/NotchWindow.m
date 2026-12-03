@@ -1280,6 +1280,7 @@ static NSFont *VPCompactMenuFont(void) {
 /* PR136: owned here because the on/off toggle lives in this controller's
  * menu -- hiding the cell and stopping the reads are one action. */
 @property (nonatomic, strong) VPWiFiMonitor *wifiMonitor;
+@property (nonatomic, copy, nullable) NSString *claudeLoginWarning;
 @property (nonatomic) BOOL wifiHovered;
 @end
 
@@ -1530,6 +1531,21 @@ static NSString *const kVPWiFiModeDefaultsKey = @"VPWiFiDisplayMode";
 
     [menu addItem:[NSMenuItem separatorItem]];
 
+    /* 3-dec-2026: Codenotch's Claude login ends after ~30 days and the numbers
+     * froze silently for 17 days. The warning sits on top, and renewing is one
+     * click away at all times. */
+    if (self.claudeLoginWarning.length) {
+        NSMenuItem *warn = [menu addItemWithTitle:self.claudeLoginWarning action:NULL keyEquivalent:@""];
+        warn.attributedTitle = [[NSAttributedString alloc] initWithString:self.claudeLoginWarning attributes:@{
+            NSFontAttributeName: [NSFont boldSystemFontOfSize:VPCompactMenuFont().pointSize],
+            NSForegroundColorAttributeName: [NSColor systemOrangeColor],
+        }];
+        warn.enabled = NO;
+    }
+    NSMenuItem *renew = [menu addItemWithTitle:@"Renovar login de Claude…" action:@selector(vp_renewClaudeLogin:) keyEquivalent:@""];
+    renew.target = self;
+    [menu addItem:[NSMenuItem separatorItem]];
+
     NSMenuItem *claudeItem = [menu addItemWithTitle:@"Claude" action:@selector(vp_toggleClaudeVisible:) keyEquivalent:@""];
     claudeItem.target = self;
     claudeItem.state = self.contentView.isClaudeVisible ? NSControlStateValueOn : NSControlStateValueOff;
@@ -1626,6 +1642,22 @@ static NSString *const kVPWiFiModeDefaultsKey = @"VPWiFiDisplayMode";
     self.contentView.codexVisible = newValue;
     [[NSUserDefaults standardUserDefaults] setBool:newValue forKey:kVPCodexVisibleDefaultsKey];
     [self vp_relayoutPill];
+}
+
+- (void)setClaudeLoginWarning:(nullable NSString *)warning {
+    _claudeLoginWarning = [warning copy];
+}
+
+/* Opens Terminal running the CLI login in Codenotch's own config dir (the
+ * same thing Scripts/codenotch-login.sh does). The user approves it in the
+ * browser; the next poll picks the new credential up on its own. */
+- (void)vp_renewClaudeLogin:(id)sender {
+    NSString *cmd = @"CLAUDE_CONFIG_DIR=\\\"$HOME/.codenotch-claude\\\" \\\"$HOME/.local/bin/claude\\\" auth login";
+    NSString *script = [NSString stringWithFormat:@"tell application \"Terminal\"\nactivate\ndo script \"%@\"\nend tell", cmd];
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
+    task.arguments = @[ @"-e", script ];
+    [task launchAndReturnError:nil];
 }
 
 #pragma mark WiFi (PR136)
